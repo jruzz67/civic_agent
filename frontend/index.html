@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>CIVIC-AGENT-NET | AI Orchestration</title>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/axios/dist/axios.min.js"></script>
+    <script src="https://unpkg.com/@supabase/supabase-js@2"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 font-sans">
+    <div id="root"></div>
+
+    <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    const SB_URL = 'https://jsfzqgylmppxalxydhjd.supabase.co';
+    const SB_KEY = 'sb_publishable_2Fv_KlrtV0G9cBDoEdQSag_YbXjnjab';
+    const supabaseClient = supabase.createClient(SB_URL, SB_KEY);
+
+    const CITY_COORDS = {
+        Chennai: { lat: 13.0827, lng: 80.2707, zoom: 12 },
+        Madurai: { lat: 9.9252, lng: 78.1198, zoom: 13 },
+        Coimbatore: { lat: 11.0168, lng: 76.9558, zoom: 12 }
+    };
+
+    function App() {
+        const [view, setView] = useState('citizen');
+        const [selectedDept, setSelectedDept] = useState('Water');
+        const [complaints, setComplaints] = useState([]);
+        const [allTasks, setAllTasks] = useState([]);
+        const [deptTasks, setDeptTasks] = useState([]);
+        const [form, setForm] = useState({ desc: '', city: 'Chennai', file: null });
+        const [loading, setLoading] = useState(false);
+
+        const [selectedLocation, setSelectedLocation] = useState(null);
+        const mapRef = useRef(null);
+        const markerRef = useRef(null);
+
+        useEffect(() => {
+            fetchData();
+            const channel = supabaseClient.channel('db-changes')
+                .on('postgres_changes', { event: '*', schema: 'public' }, () => fetchData())
+                .subscribe();
+            return () => supabaseClient.removeChannel(channel);
+        }, [selectedDept, view]);
+
+        const fetchData = async () => {
+            const { data: c } = await supabaseClient.from('complaints')
+                .select('*')
+                .order('created_at', { ascending: true });
+            setComplaints(c || []);
+
+            const { data: allT } = await supabaseClient.from('tasks')
+                .select('*, complaints(description, city, location_lat, location_long)');
+            setAllTasks(allT || []);
+
+            const { data: deptT } = await supabaseClient.from('tasks')
+                .select('*, complaints(description, city, location_lat, location_long)')
+                .eq('dept_name', selectedDept);
+            setDeptTasks(deptT || []);
+        };
+
+        useEffect(() => {
+            if (view === 'citizen' && !mapRef.current) {
+                const initial = CITY_COORDS[form.city] || CITY_COORDS.Chennai;
+                const map = L.map('map-container').setView([initial.lat, initial.lng], initial.zoom);
+                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    attribution: '&copy; OpenStreetMap contributors'
+                }).addTo(map);
+                mapRef.current = map;
+
+                map.on('click', (e) => {
+                    const { lat, lng } = e.latlng;
+                    setSelectedLocation({ lat, lng });
+                    if (markerRef.current) markerRef.current.setLatLng([lat, lng]);
+                    else markerRef.current = L.marker([lat, lng]).addTo(map);
+                });
+            }
+        }, [view]);
+
+        useEffect(() => {
+            if (mapRef.current) {
+                const coords = CITY_COORDS[form.city] || CITY_COORDS.Chennai;
+                mapRef.current.setView([coords.lat, coords.lng], coords.zoom);
+                if (markerRef.current) {
+                    markerRef.current.remove();
+                    markerRef.current = null;
+                }
+                setSelectedLocation(null);
+            }
+        }, [form.city]);
+
+        const handleFileChange = (e) => {
+            if (e.target.files && e.target.files[0]) {
+                setForm({ ...form, file: e.target.files[0] });
+            }
+        };
+
+        const handleSubmit = async (e) => {
+            e.preventDefault();
+            setLoading(true);
+
+            let imageUrl = "https://images.unsplash.com/photo-1516975080664-ed2fc6a32937";
+
+            try {
+                if (form.file) {
+                    const fileExt = form.file.name.split('.').pop();
+                    const fileName = `${Date.now()}.${fileExt}`;
+                    const filePath = `complaints-images/${fileName}`;
+
+                    const { data, error } = await supabaseClient.storage
+                        .from('complaints-images')
+                        .upload(filePath, form.file, {
+                            cacheControl: '3600',
+                            upsert: false
+                        });
+
+                    if (error) throw error;
+
+                    const { data: publicUrlData } = supabaseClient.storage
+                        .from('complaints-images')
+                        .getPublicUrl(filePath);
+
+                    imageUrl = publicUrlData.publicUrl;
+                }
+
+                await axios.post('http://localhost:8000/process-complaint', {
+                    description: form.desc,
+                    city: form.city,
+                    image_url: imageUrl,
+                    lat: selectedLocation?.lat,
+                    lng: selectedLocation?.lng,
+                });
+
+                setForm({ desc: '', city: 'Chennai', file: null });
+                setSelectedLocation(null);
+                if (markerRef.current) {
+                    markerRef.current.remove();
+                    markerRef.current = null;
+                }
+                alert("Complaint submitted!");
+            } catch (err) {
+                alert("Error: " + (err.message || "Something went wrong"));
+            }
+            setLoading(false);
+        };
+
+        const handleTaskStatusChange = async (taskId, newStatus) => {
+            if (!window.confirm(`Mark as "${newStatus}"?`)) return;
+            try {
+                await axios.post('http://localhost:8000/update-task', {
+                    task_id: taskId,
+                    status: newStatus
+                });
+            } catch (err) {
+                alert("Update failed: " + err.message);
+            }
+        };
+
+        const getProgress = (complaintId) => {
+            const related = allTasks.filter(t => t.complaint_id === complaintId);
+            if (related.length === 0) return 0;
+            const completed = related.filter(t => t.status === 'Completed').length;
+            return Math.round((completed / related.length) * 100);
+        };
+
+        const getTaskCountText = (complaintId) => {
+            const related = allTasks.filter(t => t.complaint_id === complaintId);
+            const completed = related.filter(t => t.status === 'Completed').length;
+            return `${completed} of ${related.length} tasks done`;
+        };
+
+        return (
+            <div className="min-h-screen p-4 md:p-8">
+                <header className="max-w-6xl mx-auto flex flex-col md:flex-row justify-between items-center mb-10 gap-4">
+                    <div className="text-center md:text-left">
+                        <h1 className="text-4xl font-black text-blue-500 italic tracking-tighter">CIVIC-AGENT-NET</h1>
+                        <p className="text-slate-500 font-mono text-[10px] uppercase">Hyperlocal Multi-Agent Orchestrator</p>
+                    </div>
+                    <div className="flex bg-slate-900 p-1 rounded-2xl border border-slate-800">
+                        <button onClick={() => setView('citizen')} className={`px-6 py-2 rounded-xl text-sm font-bold transition ${view === 'citizen' ? 'bg-blue-600 text-white' : 'text-slate-400'}`}>CITIZEN</button>
+                        <button onClick={() => setView('worker')} className={`px-6 py-2 rounded-xl text-sm font-bold transition ${view === 'worker' ? 'bg-emerald-600 text-white' : 'text-slate-400'}`}>DEPT WORKER</button>
+                    </div>
+                </header>
+
+                <main className="max-w-6xl mx-auto">
+                    {view === 'citizen' ? (
+                        <div className="grid lg:grid-cols-3 gap-8">
+                            <section className="lg:col-span-1">
+                                <form onSubmit={handleSubmit} className="bg-slate-900 border border-slate-800 p-6 rounded-3xl shadow-2xl sticky top-8">
+                                    <h2 className="text-xl font-bold mb-4">New Report</h2>
+                                    <div className="space-y-4">
+                                        <select value={form.city} onChange={e => setForm({ ...form, city: e.target.value })} className="w-full bg-slate-950 border border-slate-800 p-3 rounded-xl outline-none focus:border-blue-500">
+                                            <option>Chennai</option>
+                                            <option>Madurai</option>
+                                            <option>Coimbatore</option>
+                                        </select>
+
+                                        <div>
+                                            <label className="block text-sm mb-1">Pin location on map (click to place pin)</label>
+                                            <div id="map-container" className="h-48 w-full rounded-xl border border-slate-700 overflow-hidden"></div>
+                                            {selectedLocation && (
+                                                <p className="text-xs text-slate-400 mt-1">
+                                                    Lat: {selectedLocation.lat.toFixed(5)} | Lng: {selectedLocation.lng.toFixed(5)}
+                                                </p>
+                                            )}
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-sm mb-1">Upload photo (optional)</label>
+                                            <input
+                                                type="file"
+                                                accept="image/*"
+                                                onChange={handleFileChange}
+                                                className="w-full bg-slate-950 border border-slate-800 p-2 rounded-xl text-slate-300 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-sm file:font-semibold file:bg-blue-600 file:text-white hover:file:bg-blue-500"
+                                            />
+                                        </div>
+
+                                        <textarea value={form.desc} onChange={e => setForm({ ...form, desc: e.target.value })} className="w-full bg-slate-950 border border-slate-800 p-3 rounded-xl h-32 outline-none focus:border-blue-500" placeholder="Problem description..."></textarea>
+
+                                        <button type="submit" className="w-full bg-blue-600 hover:bg-blue-500 py-4 rounded-xl font-black tracking-widest uppercase transition-all disabled:opacity-50" disabled={loading}>
+                                            {loading ? 'Uploading & Orchestrating...' : 'Dispatch Agents'}
+                                        </button>
+                                    </div>
+                                </form>
+                            </section>
+
+                            <section className="lg:col-span-2 space-y-6">
+                                {complaints.map(c => {
+                                    const progress = getProgress(c.id);
+                                    return (
+                                        <div key={c.id} className="bg-slate-900 border border-slate-800 p-6 rounded-3xl">
+                                            <div className="flex justify-between mb-2">
+                                                <span className="text-[10px] font-black text-blue-500 uppercase tracking-widest">{c.status}</span>
+                                                <span className="text-slate-600 text-[10px] font-mono">{c.city} | {new Date(c.created_at).toLocaleTimeString()}</span>
+                                            </div>
+                                            <p className="text-lg font-bold mb-3">{c.description}</p>
+
+                                            <div className="mb-4">
+                                                <div className="w-full bg-slate-700 rounded-full h-2.5 overflow-hidden">
+                                                    <div className="bg-blue-600 h-2.5 rounded-full transition-all duration-500 ease-out" style={{ width: `${progress}%` }}></div>
+                                                </div>
+                                                <p className="text-xs text-slate-400 mt-1 text-center font-medium">
+                                                    Progress: {progress}% ({getTaskCountText(c.id)})
+                                                </p>
+                                            </div>
+
+                                            {c.image_url && (
+                                                <div className="mb-4">
+                                                    <p className="text-xs text-slate-400 mb-1">Attached photo:</p>
+                                                    <img
+                                                        src={c.image_url}
+                                                        alt="Complaint photo"
+                                                        className="w-full h-48 object-cover rounded-xl border border-slate-700"
+                                                        onError={(e) => { e.target.src = "https://via.placeholder.com/400x200?text=Image+Not+Found"; }}
+                                                    />
+                                                </div>
+                                            )}
+
+                                            {c.location_lat && c.location_long && (
+                                                <div className="mb-4">
+                                                    <p className="text-xs text-slate-400 mb-1">Location pinned</p>
+                                                    <div style={{ height: '180px' }} className="rounded-xl overflow-hidden border border-slate-700">
+                                                        <iframe
+                                                            width="100%"
+                                                            height="100%"
+                                                            frameBorder="0"
+                                                            style={{ border: 0 }}
+                                                            src={`https://www.openstreetmap.org/export/embed.html?bbox=${c.location_long-0.02},${c.location_lat-0.02},${c.location_long+0.02},${c.location_lat+0.02}&layer=mapnik&marker=${c.location_lat},${c.location_long}`}
+                                                            allowFullScreen
+                                                        ></iframe>
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            <div className="bg-black/50 p-4 rounded-2xl border border-slate-800 font-mono text-[11px] text-slate-400 italic">
+                                                <span className="block text-blue-400 font-bold mb-1 uppercase tracking-tighter">Agent Reasoning Log:</span>
+                                                {c.agent_reasoning || "Waiting for Triage Specialist..."}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </section>
+                        </div>
+                    ) : (
+                        <div className="space-y-8">
+                            <div className="flex flex-wrap gap-3 bg-slate-900 p-3 rounded-2xl border border-slate-800">
+                                {['Water', 'Electricity', 'Roads', 'Sanitation'].map(d => (
+                                    <button key={d} onClick={() => setSelectedDept(d)} className={`px-6 py-2 rounded-xl text-sm font-bold transition ${selectedDept === d ? 'bg-emerald-600' : 'bg-slate-950 text-slate-500'}`}>
+                                        {d}
+                                    </button>
+                                ))}
+                            </div>
+
+                            <h2 className="text-2xl font-bold">Assigned Tasks: <span className="text-emerald-500">{selectedDept} Department</span></h2>
+
+                            <div className="grid md:grid-cols-2 gap-6">
+                                {deptTasks.map(t => (
+                                    <div key={t.id} className="bg-slate-900 border-l-4 border-emerald-500 p-6 rounded-3xl shadow-xl">
+                                        <div className="text-[10px] text-slate-500 font-black uppercase mb-1">{t.complaints?.city}</div>
+                                        <h3 className="font-bold mb-3 text-slate-300">REF: {t.complaints?.description}</h3>
+
+                                        {t.complaints?.location_lat && t.complaints?.location_long && (
+                                            <div className="mb-3 text-xs text-slate-400">
+                                                <strong>Location pinned:</strong> {t.complaints.location_lat.toFixed(5)}, {t.complaints.location_long.toFixed(5)}
+                                            </div>
+                                        )}
+
+                                        <div className="bg-emerald-500/5 border border-emerald-500/20 p-4 rounded-2xl text-emerald-400 text-xs font-mono mb-4">
+                                            <strong>ASSIGNED TASK:</strong> {t.task_details}
+                                        </div>
+
+                                        <div className="flex items-center justify-between">
+                                            <span className="text-sm">
+                                                Status: <strong className={t.status === 'Completed' ? 'text-green-400' : 'text-yellow-400'}>
+                                                    {t.status}
+                                                </strong>
+                                            </span>
+
+                                            {t.status !== 'Completed' && (
+                                                <button
+                                                    onClick={() => handleTaskStatusChange(t.id, 'Completed')}
+                                                    className="bg-green-600 hover:bg-green-500 px-4 py-2 rounded-lg text-sm font-bold"
+                                                >
+                                                    Mark as Done
+                                                </button>
+                                            )}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </main>
+            </div>
+        );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+</script>
+</body>
+</html>
